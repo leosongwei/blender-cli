@@ -1,6 +1,7 @@
 ref/
 .venv/
 .blender_shots/
+.blender_cli/
 __pycache__/
 *.py[cod]
 *.egg-info/

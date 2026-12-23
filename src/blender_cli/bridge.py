@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from . import __version__
+from .diagnostics import summarize_target
 from .upstream import UpstreamError, UpstreamPool
 
 COMMAND_TYPE_RE = re.compile(r"^[a-z_]{1,40}$")
@@ -102,6 +103,7 @@ def create_app(
     default_timeout: float = 120.0,
     max_timeout: float = 600.0,
     started_at: float | None = None,
+    state_dir: str | None = None,
     cleanup_callback: Callable[[], None] | None = None,
     exit_fn: Callable[[int], None] | None = None,
 ) -> Flask:
@@ -123,6 +125,7 @@ def create_app(
         "blender_host": blender_host,
         "blender_port": int(blender_port),
         "started_at": started,
+        "state_dir": state_dir,
         "cleanup_callback": cleanup_callback,
         "exit_fn": exit_fn,
         "shutdown_lock": threading.Lock(),
@@ -176,9 +179,24 @@ def create_app(
             }
         )
 
+    def _local_diagnostics(target_host: str, target_port: int) -> dict[str, Any]:
+        try:
+            return summarize_target(
+                target_host,
+                target_port,
+                state_dir=Path(state["state_dir"]) if state.get("state_dir") else None,
+                probe_tcp=False,
+            )
+        except Exception as exc:
+            return {
+                "code": "DIAGNOSTICS_UNAVAILABLE",
+                "message": f"本地诊断读取失败: {type(exc).__name__}: {exc}",
+                "hint": "确认 Blender 面板 Start Server 状态。",
+            }
+
     @app.errorhandler(UpstreamError)
     def _handle_upstream_error(exc: UpstreamError):
-        payload = exc.to_error_dict() if hasattr(exc, "to_error_dict") else {
+        payload = dict(exc.to_error_dict()) if hasattr(exc, "to_error_dict") else {
             "code": exc.code,
             "message": str(exc),
         }
@@ -186,6 +204,15 @@ def create_app(
         in_flight = getattr(exc, "in_flight", None)
         if in_flight is not None:
             body["in_flight"] = in_flight
+        if exc.code == "BLENDER_UNREACHABLE":
+            t_host = getattr(g, "target_host", blender_host)
+            t_port = int(getattr(g, "target_port", blender_port))
+            diag = _local_diagnostics(t_host, t_port)
+            body["diagnostics"] = diag
+            short_msg = diag.get("message", "")
+            base_hint = payload.get("hint") or ""
+            diag_hint = diag.get("hint") or base_hint
+            payload["hint"] = f"[诊断 {diag.get('code')}] {short_msg} 下一步：{diag_hint}".strip()
         return jsonify(body), exc.http_status
 
     @app.errorhandler(Exception)
@@ -226,6 +253,10 @@ def create_app(
                 entry["connected"] = False
             entry.setdefault("in_flight", None)
             entry.setdefault("command_count", 0)
+            if entry["state"] == "unreachable":
+                entry["diagnostics"] = _local_diagnostics(
+                    str(entry.get("host") or blender_host), int(entry.get("port") or blender_port)
+                )
             result_upstreams.append(entry)
 
         return jsonify(
@@ -250,6 +281,9 @@ def create_app(
         no_wait: bool = False,
         overrides: dict[str, Any] | None = None,
     ) -> tuple[Any, int]:
+        overrides = overrides or {}
+        g.target_host = overrides.get("blender_host", blender_host)
+        g.target_port = overrides.get("blender_port", blender_port)
         kwargs: dict[str, Any] = {"timeout": timeout, "no_wait": no_wait}
         if overrides:
             kwargs.update(overrides)

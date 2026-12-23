@@ -103,7 +103,9 @@ def test_real_server_subprocess_lifecycle_and_signal_cleanup(tmp_path):
     env["XDG_RUNTIME_DIR"] = str(tmp_path / "run")
     # Keep parent environment deterministic: do not let an ambient token mask state-file auth.
     env.pop("BLENDER_BRIDGE_TOKEN", None)
-    runtime_state = Path(env["XDG_RUNTIME_DIR"]) / "blender-cli" / "e2e.json"
+    state_dir = tmp_path / "server-state"
+    runtime_state = state_dir / "e2e.json"
+    env.pop("BLENDER_CLI_STATE_DIR", None)
 
     proc = subprocess.Popen(
         [
@@ -116,6 +118,8 @@ def test_real_server_subprocess_lifecycle_and_signal_cleanup(tmp_path):
             "0",
             "--blender-port",
             str(fake.port),
+            "--state-dir",
+            str(state_dir),
         ],
         env=env,
         stdout=subprocess.PIPE,
@@ -179,6 +183,8 @@ def test_real_server_subprocess_lifecycle_and_signal_cleanup(tmp_path):
             "0",
             "--blender-port",
             "19876",
+            "--state-dir",
+            str(state_dir),
         ],
         env=env,
         stdout=subprocess.PIPE,

@@ -19,7 +19,7 @@ from bpy.app.handlers import persistent
 bl_info = {
     "name": "Blender CLI Bridge",
     "author": "Blender CLI contributors",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Blender CLI",
     "description": "Local TCP bridge for executing Blender Python via blender-cli",
@@ -36,9 +36,15 @@ BACKGROUND_MODE_MESSAGE = (
     "Blender CLI Bridge: background mode (blender -b) is not supported because timers "
     "do not run reliably without a GUI loop. Run Blender with a GUI (or xvfb-run -a blender)."
 )
+STATE_POINTER_FILENAME = "blender_cli_state_dir.txt"
+STATE_DIR_ENV = "BLENDER_CLI_STATE_DIR"
+RETRY_INTERVAL_SEC = 2.0
+MAX_RETRY_ATTEMPTS = 30
+STATUS_HEARTBEAT_SEC = 5.0
 
 _server = None
 _user_stopped = False
+_retry_attempts = 0
 
 
 class _InvalidParams(ValueError):
@@ -81,10 +87,31 @@ def _normalize_bind_address(value):
 def _get_preferences(context=None):
     ctx = context if context is not None else bpy.context
     try:
-        addon = ctx.preferences.addons.get(__name__)
+        addons = ctx.preferences.addons
+        addon = addons.get(__name__)
+        if addon is None and __name__ != "blender_cli_addon":
+            addon = addons.get("blender_cli_addon")
         return addon.preferences if addon is not None else None
     except Exception:
         return None
+
+
+def _project_status_dir():
+    """Resolve the project-local .blender_cli directory to write status into (never writes outside)."""
+    explicit = os.environ.get(STATE_DIR_ENV, "").strip()
+    if explicit:
+        return explicit
+    try:
+        pointer = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), STATE_POINTER_FILENAME
+        )
+        if os.path.isfile(pointer):
+            with open(pointer, "r", encoding="utf-8") as handle:
+                text = handle.read().strip().splitlines()[0].strip()
+            return text or None
+    except Exception:
+        return None
+    return None
 
 
 def _param_int(params, key, default, minimum, maximum):
@@ -173,13 +200,108 @@ class _BridgeServer:
         self.bind_address = DEFAULT_BIND_ADDRESS
         self.port = DEFAULT_PORT
         self.last_error = ""
+        self.last_drain_error = ""
+        self.last_stop_reason = ""
+        self.recent_errors = []
         self.command_queue = queue.Queue()
         self._clients = set()
         self._dead_clients = set()
         self._clients_lock = threading.Lock()
         self._accept_thread = None
+        self._last_status_write_mono = 0.0
+        self._last_status_signature = None
         # Blender compares timer callbacks by object identity, so cache the bound method once.
         self._timer_callback = self._drain_timer
+
+    def _record_error(self, message):
+        text = str(message)[:500]
+        self.recent_errors.append({"time": time.time(), "error": text})
+        if len(self.recent_errors) > 20:
+            del self.recent_errors[:-20]
+
+    def _status_snapshot(self, event, next_retry_sec=None, last_error=None, tb="", port=None):
+        timer_registered = False
+        try:
+            timer_registered = bool(bpy.app.timers.is_registered(self._timer_callback))
+        except Exception:
+            pass
+        accept_alive = self._accept_thread is not None and self._accept_thread.is_alive()
+        running = bool(self.running and self.socket is not None and timer_registered)
+        listening = bool(running and accept_alive)
+        prefs = _get_preferences()
+        auto_start = bool(getattr(prefs, "auto_start", True)) if prefs is not None else None
+        host = self.bind_address
+        err = self.last_error if last_error is None else last_error
+        return {
+            "pid": os.getpid(),
+            "blender_pid": os.getpid(),
+            "module_name": __name__,
+            "addon_version": ".".join(str(part) for part in bl_info["version"]),
+            "blender_version": str(getattr(bpy.app, "version_string", "")),
+            "host": host,
+            "port": int(self.port if port is None else port),
+            "running": running,
+            "listening": listening,
+            "server_running_flag": bool(self.running),
+            "timer_registered": timer_registered,
+            "accept_thread_alive": accept_alive,
+            "auto_start": auto_start,
+            "user_stopped": bool(_user_stopped),
+            "last_error": str(err or ""),
+            "last_drain_error": str(self.last_drain_error or ""),
+            "last_stop_reason": str(self.last_stop_reason or ""),
+            "last_event": str(event),
+            "attempts": int(_retry_attempts),
+            "next_retry_in_sec": next_retry_sec,
+            "traceback": str(tb or ""),
+            "recent_errors": list(self.recent_errors[-20:]),
+            "updated_at": time.time(),
+        }
+
+    def _persist_status(
+        self, event, force=True, next_retry_sec=None, last_error=None, tb="", port=None
+    ):
+        # Best-effort project-local write: must never crash Blender or the timer.
+        tmp_path = None
+        try:
+            status_dir = _project_status_dir()
+            if not status_dir:
+                return False
+            snapshot = self._status_snapshot(
+                event, next_retry_sec=next_retry_sec, last_error=last_error, tb=tb, port=port
+            )
+            signature = (
+                snapshot["listening"],
+                snapshot["running"],
+                snapshot["last_error"],
+                snapshot["last_drain_error"],
+                snapshot["user_stopped"],
+                snapshot["attempts"],
+                snapshot["next_retry_in_sec"] is not None,
+            )
+            now = time.monotonic()
+            if (
+                not force
+                and signature == self._last_status_signature
+                and (now - self._last_status_write_mono) < STATUS_HEARTBEAT_SEC
+            ):
+                return False
+            os.makedirs(status_dir, exist_ok=True)
+            final_path = os.path.join(status_dir, f"addon-{os.getpid()}.json")
+            tmp_path = os.path.join(
+                status_dir, f".addon-{os.getpid()}.{int(time.time() * 1000000)}.tmp"
+            )
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                json.dump(snapshot, handle, ensure_ascii=False)
+            os.replace(tmp_path, final_path)
+            self._last_status_write_mono = now
+            self._last_status_signature = signature
+            return True
+        except BaseException:
+            with contextlib.suppress(Exception):
+                if tmp_path and os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            return False
 
     def _desired_addr_label(self):
         listener = self.socket
@@ -198,20 +320,27 @@ class _BridgeServer:
         return bool(self.running and self.socket is not None and thread_alive and timer_registered)
 
     def start(self, port=DEFAULT_PORT, bind_address=DEFAULT_BIND_ADDRESS):
+        self.bind_address = str(bind_address or DEFAULT_BIND_ADDRESS)
+        self.port = int(port)
         if bpy.app.background:
             self.last_error = BACKGROUND_MODE_MESSAGE
             print(BACKGROUND_MODE_MESSAGE)
+            self._persist_status("background_refused", port=self.port)
             return False
         if self.is_running():
+            self._persist_status("already_running", port=self.port)
             return True
         if self.running or self.socket is not None:
-            self.stop()
+            self.stop("restart_cleanup")
 
         try:
             host = _normalize_bind_address(bind_address)
+            self.bind_address = host
         except ValueError as exc:
             self.last_error = f"Blender CLI Bridge: {exc}"
+            self._record_error(self.last_error)
             print(self.last_error)
+            self._persist_status("start_failed", port=self.port)
             return False
 
         listener = None
@@ -227,7 +356,9 @@ class _BridgeServer:
             self.socket = None
             self.running = False
             self.last_error = f"Blender CLI Bridge: failed to listen on {host}:{port}: {exc}"
+            self._record_error(self.last_error)
             print(self.last_error)
+            self._persist_status("start_failed", port=self.port, tb=traceback.format_exc())
             return False
 
         self._drain_queue()
@@ -257,16 +388,21 @@ class _BridgeServer:
             self._accept_thread = accept_thread
             accept_thread.start()
         except Exception as exc:
-            self.stop()
+            self.stop("start_failed_cleanup")
             self.last_error = f"Blender CLI Bridge: failed to start server: {exc}"
+            self._record_error(self.last_error)
             print(self.last_error)
+            self._persist_status("start_failed", port=self.port, tb=traceback.format_exc())
             return False
 
+        self.last_stop_reason = ""
+        self._persist_status("start_ok", port=self.port)
         print(f"Blender CLI Bridge: listening on {host}:{self.port}")
         return True
 
-    def stop(self):
+    def stop(self, reason="stop"):
         self.running = False
+        self.last_stop_reason = str(reason)
         with contextlib.suppress(Exception):
             if bpy.app.timers.is_registered(self._timer_callback):
                 bpy.app.timers.unregister(self._timer_callback)
@@ -287,6 +423,7 @@ class _BridgeServer:
         for conn in clients:
             _close_socket(conn.sock)
         self._drain_queue()
+        self._persist_status(reason)
 
     def _drain_queue(self):
         while True:
@@ -440,9 +577,14 @@ class _BridgeServer:
                     self._send_bytes(conn, data)
                 except BaseException:
                     self._mark_dead(conn)
+            self._persist_status("heartbeat", force=False)
             return TIMER_INTERVAL_SEC if self.running else None
-        except BaseException:
-            print("Blender CLI Bridge: drain timer error (kept alive):\n" + traceback.format_exc())
+        except BaseException as exc:
+            tb = traceback.format_exc()
+            self.last_drain_error = f"{type(exc).__name__}: {exc}"
+            self._record_error(f"drain timer: {self.last_drain_error}")
+            print("Blender CLI Bridge: drain timer error (kept alive):\n" + tb)
+            self._persist_status("drain_error", force=False, tb=tb)
             return TIMER_INTERVAL_SEC if self.running else None
 
     def execute_command(self, req):
@@ -455,6 +597,7 @@ class _BridgeServer:
         handlers = {
             "ping": self._cmd_ping,
             "info": self._cmd_info,
+            "server_status": self._cmd_server_status,
             "scene": self._cmd_scene,
             "execute": self._cmd_execute,
             "screenshot": self._cmd_screenshot,
@@ -473,6 +616,10 @@ class _BridgeServer:
 
     def _cmd_ping(self, params):
         return {"pong": True, "timestamp": time.time()}
+
+    def _cmd_server_status(self, params):
+        self._persist_status("server_status_query", force=False)
+        return self._status_snapshot("tcp_query")
 
     def _cmd_info(self, params):
         scene = bpy.context.scene
@@ -718,8 +865,9 @@ def _get_server():
 
 
 def _start_from_preferences():
-    global _user_stopped
+    global _user_stopped, _retry_attempts
     _user_stopped = False
+    _retry_attempts = 0
     prefs = _get_preferences()
     port = int(getattr(prefs, "port", DEFAULT_PORT)) if prefs is not None else DEFAULT_PORT
     bind_address = (
@@ -727,12 +875,33 @@ def _start_from_preferences():
         if prefs is not None
         else DEFAULT_BIND_ADDRESS
     )
-    return _get_server().start(port=port, bind_address=bind_address)
+    ok = _get_server().start(port=port, bind_address=bind_address)
+    if not ok and not bpy.app.background:
+        _schedule_start_check()
+    return ok
 
 
 @persistent
 def _on_load_post(*_args):
     _schedule_start_check()
+
+
+def _schedule_retry_or_give_up(server, port, last_error=None, tb=""):
+    global _retry_attempts
+    _retry_attempts += 1
+    if _retry_attempts < MAX_RETRY_ATTEMPTS:
+        server._persist_status(
+            "retry_scheduled",
+            port=port,
+            last_error=last_error,
+            tb=tb,
+            next_retry_sec=RETRY_INTERVAL_SEC,
+        )
+        return RETRY_INTERVAL_SEC
+    server._persist_status(
+        "retry_exhausted", port=port, last_error=last_error, tb=tb, next_retry_sec=None
+    )
+    return None
 
 
 def _ensure_started_once():
@@ -742,6 +911,9 @@ def _ensure_started_once():
         prefs = _get_preferences()
         auto_start = bool(getattr(prefs, "auto_start", True)) if prefs is not None else True
         if not auto_start or _user_stopped:
+            _get_server()._persist_status(
+                "auto_start_disabled" if not auto_start else "user_stopped"
+            )
             return None
         port = int(getattr(prefs, "port", DEFAULT_PORT)) if prefs is not None else DEFAULT_PORT
         bind_address = (
@@ -757,18 +929,34 @@ def _ensure_started_once():
         server = _get_server()
         if server.is_running():
             if server.port != port or server.bind_address != normalized_bind:
-                server.stop()
-                server.start(port=port, bind_address=normalized_bind)
+                server.stop("rebind")
+                if not server.start(port=port, bind_address=normalized_bind):
+                    return _schedule_retry_or_give_up(
+                        server, port, last_error=server.last_error
+                    )
+            global _retry_attempts
+            _retry_attempts = 0
+            server._persist_status("running", force=False, next_retry_sec=None)
             return None
-        server.start(port=port, bind_address=normalized_bind)
-    except Exception:
-        print("Blender CLI Bridge: auto-start check failed:\n" + traceback.format_exc())
-    return None
+        if server.start(port=port, bind_address=normalized_bind):
+            _retry_attempts = 0
+            return None
+        return _schedule_retry_or_give_up(server, port, last_error=server.last_error)
+    except BaseException as exc:
+        tb = traceback.format_exc()
+        print("Blender CLI Bridge: auto-start check failed:\n" + tb)
+        server = _get_server()
+        err = f"auto-start exception: {type(exc).__name__}: {exc}"
+        server.last_error = err
+        server._record_error(err)
+        return _schedule_retry_or_give_up(server, server.port, last_error=err, tb=tb)
 
 
 def _schedule_start_check():
+    global _retry_attempts
     with contextlib.suppress(Exception):
         if not bpy.app.timers.is_registered(_ensure_started_once):
+            _retry_attempts = 0
             bpy.app.timers.register(_ensure_started_once, first_interval=0.5, persistent=True)
 
 
@@ -808,7 +996,7 @@ class BLENDERCLI_OT_stop_server(bpy.types.Operator):
     def execute(self, context):
         global _user_stopped
         _user_stopped = True
-        _get_server().stop()
+        _get_server().stop("user_stop")
         return {"FINISHED"}
 
 
@@ -874,7 +1062,7 @@ def unregister():
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     if _server is not None:
-        _server.stop()
+        _server.stop("unregister")
     for cls in reversed(_CLASSES):
         with contextlib.suppress(Exception):
             bpy.utils.unregister_class(cls)

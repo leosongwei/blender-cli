@@ -22,31 +22,52 @@ from .bridge import create_app
 from .upstream import UpstreamPool
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+PROJECT_STATE_DIRNAME = ".blender_cli"
+STATE_DIR_ENV = "BLENDER_CLI_STATE_DIR"
 
 
-def runtime_dir() -> Path:
-    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
-    directory = Path(base).expanduser() / "blender-cli"
-    directory.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(directory, 0o700)
+def runtime_dir(create: bool = False, override: str | Path | None = None) -> Path:
+    """Resolve the bridge runtime directory without touching disk on reads.
+
+    Defaults to the project's `.blender_cli/` directory (found upward from cwd),
+    which stays on the shared project mount inside file sandboxes.
+    """
+    explicit = override or os.environ.get(STATE_DIR_ENV)
+    if explicit:
+        directory = Path(explicit).expanduser().resolve()
+    else:
+        cwd = Path.cwd().resolve()
+        directory = None
+        for base in (cwd, *cwd.parents):
+            candidate = base / PROJECT_STATE_DIRNAME
+            if candidate.is_dir():
+                directory = candidate
+                break
+        if directory is None:
+            directory = cwd / PROJECT_STATE_DIRNAME
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(directory, 0o700)
+        if not os.access(directory, os.W_OK):
+            raise PermissionError(f"Runtime directory is not writable: {directory}")
     return directory
 
 
-def state_file_path(name: str) -> Path:
+def state_file_path(name: str, create_dir: bool = False) -> Path:
     if not NAME_RE.fullmatch(name):
         raise ValueError(f"Invalid bridge name: {name!r}")
-    return runtime_dir() / f"{name}.json"
+    return runtime_dir(create=create_dir) / f"{name}.json"
 
 
 def log_file_path(name: str) -> Path:
     if not NAME_RE.fullmatch(name):
         raise ValueError(f"Invalid bridge name: {name!r}")
-    return runtime_dir() / f"{name}.log"
+    return runtime_dir(create=False) / f"{name}.log"
 
 
 def write_state_file(name: str, state: dict[str, Any]) -> Path:
-    final_path = state_file_path(name)
+    final_path = state_file_path(name, create_dir=True)
     tmp_path = final_path.with_name(f"{final_path.name}.{os.getpid()}.tmp")
     try:
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -131,6 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--default-timeout", type=float, default=120.0)
     parser.add_argument("--max-timeout", type=float, default=600.0)
     parser.add_argument("--log-file", default=None)
+    parser.add_argument("--state-dir", default=None)
     parser.add_argument("--allow-remote", action="store_true")
     return parser
 
@@ -171,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     host = _validate_args(parser, args)
+    if args.state_dir:
+        os.environ[STATE_DIR_ENV] = str(Path(args.state_dir).expanduser().resolve())
     token = args.token or secrets.token_urlsafe(32)
     started_at = time.time()
     logger = _configure_logging(args.log_file)
@@ -199,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         default_timeout=args.default_timeout,
         max_timeout=args.max_timeout,
         started_at=started_at,
+        state_dir=str(runtime_dir(create=False)),
         cleanup_callback=cleanup_own_state,
         exit_fn=os._exit,
     )
@@ -214,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
         "blender_host": args.blender_host,
         "blender_port": args.blender_port,
         "started_at": started_at,
+        "state_dir": str(runtime_dir(create=False)),
+        "project_dir": str(Path.cwd().resolve()),
     }
 
     try:

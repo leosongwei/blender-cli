@@ -5,26 +5,46 @@ description: Control a running Blender GUI on this machine via blender-cli (exec
 
 # Blender CLI 操作指南
 
-`blender-cli`（一次性 CLI）→ 本机 tmux 中的 `blender-cli-server`（HTTP bridge）→ Blender GUI 内的插件（默认 TCP `127.0.0.1:19876`）；建模代码在**用户打开的 Blender GUI 主线程**里执行，插件不支持 `blender -b` 后台模式。
+`blender-cli`（一次性 CLI）→ 后台常驻的 `blender-cli-server`（HTTP bridge，默认直接后台运行，`--tmux` 可选）→ Blender GUI 内的插件（默认 TCP `127.0.0.1:19876`）；建模代码在**用户打开的 Blender GUI 主线程**里执行，插件不支持 `blender -b` 后台模式。
 
-## 安装本 Skill（供 agent 加载）
+## 安装与刷新本 Skill（供 agent 加载）
 
 - 项目级（默认写到当前目录的 `.agents/skills/blender/`）：在目标项目目录执行 `blender-cli install-skills`（或加 `--project-dir /path/to/project` 指定项目）。
 - 用户级：执行 `blender-cli install-skills --skills-dir ~/.agents/skills`（Claude Code 可用 `--skills-dir ~/.claude/skills`）。
-- 确保 `blender-cli` 已安装（见仓库 README，推荐 `uv tool install` 或 `uv tool install dist/*.whl`），并且 Blender 插件已安装、在 GUI 中勾选启用。
+- **更新版本后的完整刷新流程**（重装 whl 后在目标项目目录执行，确保插件和 skill 都来自新版包）：
+  ```bash
+  uv tool install --force <新版 whl 路径>
+  cd <目标项目目录>
+  blender-cli install-addon
+  blender-cli install-skills
+  ```
+  然后让用户在 Blender 里重启一次，或在 Add-ons 里取消勾选再重新勾选 `Interface: Blender CLI Bridge`（仅面板 Stop/Start 不会重新加载 Python 模块）。若当前沙箱不允许写 Blender 用户插件目录，由用户在可写终端执行上述安装命令。
+
+## 运行时文件位置（沙箱友好）
+
+- bridge 的连接信息/token、日志和锁文件默认都在**当前项目目录的 `.blender_cli/`** 下（在子目录执行会自动向上找到已有的 `.blender_cli`）；截图 PNG 默认在项目 `.blender_shots/` 下。
+- 不依赖 `XDG_RUNTIME_DIR` 或 `/tmp`，因此 `/run/user/...` 只读、`/tmp` 私有挂载不影响后续命令。无需手动设置环境变量，**在同一项目目录下直接连续运行子命令即可**。`up` 默认不需要 tmux；只有显式加 `--tmux` 才使用 tmux。
+- 插件也会把自身运行状态（是否在监听、`last_error`、重试次数等）写到项目 `.blender_cli/addon-<pid>.json`（若指针配置可用；写盘失败不会影响插件运行）。TCP 连通时 `doctor` 还会直接在线查询插件内存状态。
 
 ## 快速启动流程
 
-1. 确保 bridge 常驻服务在运行（幂等，已在跑会直接复用）：
+1. 启动常驻 bridge（幂等，已在跑会直接复用，会自动把状态写到项目 `.blender_cli/`）：
    ```bash
    blender-cli up
    ```
-2. 检查 Blender 是否可连：
+   - `up` 最后会额外报告插件状态：看到 `blender addon: ready` 才能直接建模；若看到 `warning: bridge 已启动，但 Blender 插件尚未就绪`，不要直接发建模脚本，先走第 2 步诊断。
+2. 检查与诊断：
    ```bash
    blender-cli status
+   blender-cli doctor          # 汇总 bridge、Blender 进程、插件文件、端口与插件 last_error；--json 可解析
    ```
-   - 退出码 `0` 且显示 `blender: ready`：可以开始操作。`blender: busy` 也会退出 `0`，表示有别的命令正在跑，先等它结束。
-   - 退出码 `3` / `blender: unreachable`：不要反复重发 `exec`。依次检查：Blender GUI 是否已打开（不是 `-b`）；插件是否已安装并启用；3D 视口按 `N` → `Blender CLI` 面板是否为 running、端口是否为 `19876`（可点 `Start Server`）。未装插件时可用 `blender-cli install-addon --print-path` 获取插件文件路径并交给用户在 GUI 中安装启用（勾选启用必须在 Blender GUI 里做）。
+   - `blender: ready`（退出码 `0`）：可以开始操作。`busy`（退出码 `0`）：有别的命令在跑，先等它结束。
+   - `blender: unreachable`（退出码 `3`）或 `doctor` 非 0：**不要反复重发 `exec`/`shot`**。先看 `doctor` 的 `blender process` 和 `diagnosis [<code>]`：
+     - `BLENDER_NOT_RUNNING`：Blender GUI 没在运行，请用户打开 Blender（不是 `-b`）。
+     - `USER_STOPPED` / `AUTO_START_DISABLED`：插件被手动 Stop 或关闭了自启，需要用户在面板点 Start Server，或在 Blender Python Console 执行 `import bpy; bpy.ops.blender_cli.start_server()`。
+     - `BIND_PORT_IN_USE`：插件会每 2 秒自动重试（启动窗口约 60 秒内）；多半是另一个 Blender 实例或刚退出的旧进程还占着端口，按诊断提示处理或稍后查看 `doctor`。
+     - `PORT_MISMATCH`：有插件实例在别的端口监听，按提示 `blender-cli up --restart --blender-port <端口>` 连接正确端口。
+     - 未启用/未安装：引导用户在 Add-ons 勾选 `Interface: Blender CLI Bridge` 并 `Save Preferences`（未装插件先 `install-addon`；首次新建 addons 目录或刚更新插件文件后需重启一次 Blender）。
 
 ## 核心命令与示例
 
@@ -121,12 +141,12 @@ blender-cli exec 'import bpy; bpy.ops.wm.read_homefile(use_empty=True); print("r
 | `0` | 成功（`status` 下 `busy` 也是 `0`） | 正常继续；检查 `status` 输出确认是否 busy |
 | `1` | `exec` 脚本抛异常 | 看 stderr 的 `<blender-cli>` 行号与异常消息；若已部分执行，重写为幂等版本（按名字复用/先删后建）再重发修正版 |
 | `2` | 参数/JSON/代码为空或 bridge `BAD_REQUEST` | 修正命令参数、文件路径或 `--params` JSON |
-| `3` | Blender 不可达、socket 断流或插件返回命令错误 | 先 `blender-cli status`；若不可达检查 GUI、插件启用与端口；若断流按超时纪律先查场景，不要盲目重发建模代码 |
+| `3` | Blender 不可达、socket 断流或插件返回命令错误 | 先 `blender-cli doctor` 看根因与插件 `last_error`，不要盲目重发建模代码 |
 | `4` | 通信超时（bridge `UPSTREAM_TIMEOUT` 或 CLI httpx 超时） | **严禁直接重发代码**；循环 `blender-cli status` 等不再 busy 后查场景确认执行结果 |
-| `5` | 连不上 bridge（未启动或状态文件缺失） | 运行 `blender-cli up`；仍失败看 `blender-cli logs -n 50` |
-| `6` | 未授权（token 不符）或 Origin 被拒 | 使用状态文件默认寻址（不要手传错 `--token`/`--url`）；必要时 `blender-cli down && blender-cli up` |
+| `5` | 连不上 bridge（未启动或项目 `.blender_cli/` 无状态文件） | 运行 `blender-cli up`；仍失败看 `blender-cli logs -n 50` 或 `doctor` |
+| `6` | 未授权（token 不符）或 Origin 被拒 | 使用项目目录默认寻址（不要手传错 `--token`/`--url`）；必要时 `blender-cli down && blender-cli up` |
 | `7` | `UPSTREAM_BUSY`（`no_wait` 被拒或等锁超时） | 另一个命令/session 正占用连接；`blender-cli status` 看 `in_flight`，稍后重试或错峰 |
-| `8` | `up` 启动失败或找不到 `tmux` | 安装 tmux；或看 `blender-cli logs -n 50`（端口冲突换 `--port 0` 或 `--name`） |
+| `8` | `up` 启动失败 | 看 `blender-cli logs -n 50`（日志在项目 `.blender_cli/` 下）；显式 `--port` 冲突可换 `--port 0` 或 `--name` |
 | `9` | bridge 内部错误或收到异常响应 | `blender-cli logs -n 100` 查服务端堆栈 |
 
 ## 多实例并行

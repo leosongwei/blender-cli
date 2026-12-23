@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -21,8 +22,8 @@ from uuid import uuid4
 
 import httpx
 
-from . import __version__
-from .server import NAME_RE, runtime_dir as _server_runtime_dir
+from . import __version__, diagnostics
+from .server import NAME_RE, STATE_DIR_ENV, runtime_dir as _server_runtime_dir
 
 try:
     import fcntl
@@ -43,16 +44,16 @@ class _ClientTransportError(Exception):
         self.hint = hint
 
 
-def runtime_dir() -> Path:
-    return _server_runtime_dir()
+def runtime_dir(create: bool = False) -> Path:
+    return _server_runtime_dir(create=create)
 
 
 def _state_path(name: str) -> Path:
-    return runtime_dir() / f"{name}.json"
+    return runtime_dir(create=False) / f"{name}.json"
 
 
 def _log_path(name: str) -> Path:
-    return runtime_dir() / f"{name}.log"
+    return runtime_dir(create=False) / f"{name}.log"
 
 
 def _tmux_session_name(name: str) -> str:
@@ -223,11 +224,23 @@ def _report_error(
     formatted = _format_in_flight(in_flight)
     if formatted:
         print(f"in_flight: {formatted}", file=sys.stderr)
+    diag = payload.get("diagnostics") if isinstance(payload.get("diagnostics"), dict) else None
+    if diag:
+        m_status = diag.get("matching_status") if isinstance(diag.get("matching_status"), dict) else {}
+        if m_status.get("last_error"):
+            print(f"addon last_error: {m_status['last_error']}", file=sys.stderr)
+        action = diag.get("next_command") or diag.get("console_code")
+        if action:
+            print(f"Try: {action}", file=sys.stderr)
     return exit_code
 
 
 def _handle_transport_error(args: argparse.Namespace, exc: _ClientTransportError) -> int:
-    payload = {"ok": False, "error": {"code": "BRIDGE_UNREACHABLE", "message": exc.message, "hint": exc.hint}}
+    hint = exc.hint
+    if exc.exit_code == 5 and "doctor" not in hint:
+        name_part = f" --name {_bridge_name(args)}" if _bridge_name(args) != "default" else ""
+        hint = f"{hint}；若 bridge 已在运行请执行: blender-cli doctor{name_part}"
+    payload = {"ok": False, "error": {"code": "BRIDGE_UNREACHABLE", "message": exc.message, "hint": hint}}
     if exc.exit_code == 4:
         payload["error"]["code"] = "UPSTREAM_TIMEOUT"
         return _report_error(args, payload, 4)
@@ -235,8 +248,8 @@ def _handle_transport_error(args: argparse.Namespace, exc: _ClientTransportError
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(exc.message if exc.message == exc.hint else f"Error: {exc.message}", file=sys.stderr)
-        if exc.hint != exc.message:
-            print(f"Hint: {exc.hint}", file=sys.stderr)
+        if hint != exc.message:
+            print(f"Hint: {hint}", file=sys.stderr)
     return exc.exit_code
 
 
@@ -290,9 +303,18 @@ def _tail_file(path: Path, count: int) -> list[str]:
 
 
 @contextlib.contextmanager
-def _up_lock(name: str):
-    lock_path = runtime_dir() / f"{name}.lock"
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+def _up_lock(name: str, create_dir: bool = True):
+    directory = runtime_dir(create=create_dir)
+    if not create_dir and not directory.is_dir():
+        yield
+        return
+    lock_path = directory / f"{name}.lock"
+    flags = os.O_RDWR | (os.O_CREAT if create_dir else 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except FileNotFoundError:
+        yield
+        return
     handle = os.fdopen(fd, "r+")
     try:
         if fcntl is not None:
@@ -337,6 +359,63 @@ def _probe_healthz(url: str, expected_name: str | None = None) -> bool:
         return False
 
 
+def _report_up_readiness(url: str, token: str, blender_host: str, blender_port: int) -> None:
+    try:
+        with _new_client(httpx.Timeout(4.0, connect=1.0)) as client:
+            resp = client.get(
+                f"{url.rstrip('/')}/v1/status?probe=1",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        body = resp.json() if resp.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        print("note: bridge is running; check Blender addon readiness with: blender-cli status", file=sys.stderr)
+        return
+    upstreams = body.get("upstreams") if isinstance(body, dict) else None
+    if not isinstance(upstreams, list) or not upstreams:
+        print("note: bridge is running; run blender-cli status to check the Blender addon.", file=sys.stderr)
+        return
+    selected = next(
+        (
+            u for u in upstreams
+            if isinstance(u, dict) and u.get("host") == blender_host and u.get("port") == blender_port
+        ),
+        None,
+    ) or next((u for u in upstreams if isinstance(u, dict)), None)
+    if selected and selected.get("state") == "ready":
+        version = selected.get("blender_version") or "?"
+        print(f"blender addon: ready ({selected.get('host')}:{selected.get('port')}, version={version})")
+        return
+    state_label = selected.get("state") if selected else "unreachable"
+    print(
+        f"warning: bridge 已启动，但 Blender 插件尚未就绪（state={state_label}，目标 {blender_host}:{blender_port}）。",
+        file=sys.stderr,
+    )
+    diag = selected.get("diagnostics") if isinstance(selected, dict) else None
+    if isinstance(diag, dict):
+        print(f"诊断 [{diag.get('code')}]: {diag.get('message')}", file=sys.stderr)
+        print(f"建议: {diag.get('hint')}", file=sys.stderr)
+        action = diag.get("next_command") or diag.get("console_code")
+        if action:
+            print(f"可直接执行: {action}", file=sys.stderr)
+    else:
+        print("可执行 blender-cli doctor 查看详细诊断。", file=sys.stderr)
+
+
+def _refresh_addon_pointer_best_effort() -> None:
+    try:
+        state_dir = str(runtime_dir(create=True))
+        for addon_path in diagnostics.installed_addon_files():
+            try:
+                pointer = addon_path.parent / diagnostics.STATE_POINTER_FILENAME
+                tmp = pointer.with_name(f"{pointer.name}.{os.getpid()}.tmp")
+                tmp.write_text(state_dir + "\n", encoding="utf-8")
+                os.replace(tmp, pointer)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
 def _cmd_up(args: argparse.Namespace) -> int:
     name = _bridge_name(args)
     if not NAME_RE.fullmatch(name):
@@ -349,11 +428,11 @@ def _cmd_up(args: argparse.Namespace) -> int:
         print("Error: --port must be between 0 and 65535", file=sys.stderr)
         return 2
 
-    tmux_bin = shutil.which("tmux")
-    if not tmux_bin:
+    use_tmux = bool(getattr(args, "tmux", False))
+    tmux_bin = shutil.which("tmux") if use_tmux else None
+    if use_tmux and not tmux_bin:
         print(
-            "Error: 未找到 tmux，请先安装（如 sudo apt install tmux / brew install tmux），"
-            "或手动前台运行 blender-cli-server。",
+            "Error: 未找到 tmux（仅 --tmux 模式需要 tmux），请安装 tmux 或去掉 --tmux 使用默认后台启动。",
             file=sys.stderr,
         )
         return 8
@@ -362,7 +441,9 @@ def _cmd_up(args: argparse.Namespace) -> int:
     blender_port = args.blender_port if args.blender_port is not None else 19876
     tmux_name = _tmux_session_name(name)
 
-    with _up_lock(name):
+    with _up_lock(name, create_dir=True):
+        if getattr(args, "restart", False):
+            _down_unlocked(name)
         state = _read_json_file(_state_path(name))
         if (
             state
@@ -370,32 +451,50 @@ def _cmd_up(args: argparse.Namespace) -> int:
             and isinstance(state.get("token"), str)
             and state.get("token")
         ):
-            url = state["url"]
+            url = state["url"].rstrip("/")
             if _probe_healthz(url, expected_name=name):
-                if getattr(args, "restart", False):
-                    _down_unlocked(name)
-                    state = None
-                else:
-                    existing_bp = state.get("blender_port")
-                    if args.blender_port is not None and existing_bp is not None and existing_bp != blender_port:
-                        print(
-                            f"note: existing bridge targets Blender port {existing_bp}, "
-                            f"requested {blender_port}; not restarting a bridge in use "
-                            f"(use a different --name or run blender-cli down --name {name} first).",
-                            file=sys.stderr,
-                        )
-                    print(f"bridge already running: {url}")
-                    return 0
+                existing_bp = state.get("blender_port")
+                if args.blender_port is not None and existing_bp is not None and existing_bp != blender_port:
+                    print(
+                        f"note: existing bridge targets Blender port {existing_bp}, "
+                        f"requested {blender_port}; not restarting a bridge in use "
+                        f"(use --restart or a different --name).",
+                        file=sys.stderr,
+                    )
+                print(f"bridge already running: {url}")
+                token = str(state["token"])
+                _report_up_readiness(url, token, str(state.get("blender_host", blender_host)), int(existing_bp or blender_port))
+                _refresh_addon_pointer_best_effort()
+                return 0
 
-        tmux_state = _tmux_run(tmux_bin, ["has-session", "-t", tmux_name])
-        if tmux_state.returncode == 0:
-            _tmux_run(tmux_bin, ["kill-session", "-t", tmux_name])
+        if getattr(args, "ensure_addon", False):
+            rc_install = _cmd_install_addon(
+                argparse.Namespace(addons_dir=None, no_overwrite=False, print_path=False)
+            )
+            if rc_install != 0:
+                print("warning: --ensure-addon 未能直接写入 Blender 插件目录，bridge 仍会继续启动。", file=sys.stderr)
+        _refresh_addon_pointer_best_effort()
+
+        if use_tmux:
+            assert tmux_bin is not None
+            tmux_state = _tmux_run(tmux_bin, ["has-session", "-t", tmux_name])
+            if tmux_state.returncode == 0:
+                _tmux_run(tmux_bin, ["kill-session", "-t", tmux_name])
 
         _remove_state_if_unchanged(name, state.get("pid") if state else ...)
 
         http_port = args.port if args.port is not None else (18976 if name == "default" else 0)
-        log_file = _log_path(name)
-        log_file.parent.mkdir(parents=True, exist_ok=True)
+        if args.port is None and http_port != 0:
+            port_open, _ = diagnostics.tcp_port_open("127.0.0.1", http_port, timeout=0.2)
+            if port_open:
+                print(
+                    f"note: HTTP 端口 {http_port} 已被其他进程占用且不属于当前项目状态文件，自动改用系统分配的空闲端口。",
+                    file=sys.stderr,
+                )
+                http_port = 0
+
+        log_dir = runtime_dir(create=True)
+        log_file = log_dir / f"{name}.log"
         server_argv = [
             sys.executable,
             "-m",
@@ -408,21 +507,42 @@ def _cmd_up(args: argparse.Namespace) -> int:
             blender_host,
             "--blender-port",
             str(blender_port),
+            "--state-dir",
+            str(log_dir),
         ]
-        shell_cmd = f"exec {shlex.join(server_argv)} >> {shlex.quote(str(log_file))} 2>&1"
-        _clean_stale_tmux_env()
-        created = subprocess.run(
-            [tmux_bin, "new-session", "-d", "-s", tmux_name, shell_cmd],
-            capture_output=True,
-            text=True,
-        )
-        if created.returncode != 0 and "duplicate session" not in (created.stderr or ""):
-            print(
-                f"Error: tmux new-session failed: {(created.stderr or created.stdout or '').strip()}",
-                file=sys.stderr,
+        proc = None
+        if use_tmux:
+            assert tmux_bin is not None
+            shell_cmd = f"exec {shlex.join(server_argv)} >> {shlex.quote(str(log_file))} 2>&1"
+            _clean_stale_tmux_env()
+            created = subprocess.run(
+                [tmux_bin, "new-session", "-d", "-s", tmux_name, shell_cmd],
+                capture_output=True,
+                text=True,
             )
-            return 8
+            if created.returncode != 0 and "duplicate session" not in (created.stderr or ""):
+                print(
+                    f"Error: tmux new-session failed: {(created.stderr or created.stdout or '').strip()}",
+                    file=sys.stderr,
+                )
+                return 8
+        else:
+            log_handle = open(log_file, "ab")
+            try:
+                proc = subprocess.Popen(
+                    server_argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                    cwd=str(log_dir.parent),
+                )
+            finally:
+                log_handle.close()
 
+        ready_url = None
+        ready_token = None
         deadline = time.monotonic() + 10.0
         while True:
             current = _read_json_file(_state_path(name))
@@ -436,27 +556,53 @@ def _cmd_up(args: argparse.Namespace) -> int:
                         )
                     body = resp.json() if resp.status_code == 200 else None
                     if resp.status_code == 200 and isinstance(body, dict) and body.get("ok") is True:
-                        print(
-                            f"bridge started: {current_url} (tmux session: {tmux_name}, "
-                            f"blender target: {blender_host}:{blender_port})"
-                        )
-                        return 0
+                        ready_url, ready_token = current_url, str(current["token"])
+                        break
                 except (httpx.HTTPError, ValueError):
                     pass
 
-            session_check = _tmux_run(tmux_bin, ["has-session", "-t", tmux_name])
-            if session_check.returncode != 0:
-                break
+            if proc is not None:
+                if proc.poll() is not None:
+                    break
+            elif use_tmux:
+                session_check = _tmux_run(tmux_bin, ["has-session", "-t", tmux_name])
+                if session_check.returncode != 0:
+                    break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(0.1, max(0.0, remaining)))
 
-        print(f"Error: bridge failed to become ready within 10s (tmux session: {tmux_name})", file=sys.stderr)
+        if ready_url is not None and ready_token is not None:
+            if use_tmux:
+                print(
+                    f"bridge started: {ready_url} (tmux session: {tmux_name}, "
+                    f"blender target: {blender_host}:{blender_port})"
+                )
+            else:
+                pid_label = proc.pid if proc is not None else "?"
+                print(
+                    f"bridge started: {ready_url} (pid={pid_label}, "
+                    f"blender target: {blender_host}:{blender_port}, state_dir={log_dir})"
+                )
+            _report_up_readiness(ready_url, ready_token, blender_host, blender_port)
+            return 0
+
+        # Never leave a half-started child process behind on failed up.
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+        print(f"Error: bridge failed to become ready within 10s (state_dir={log_dir})", file=sys.stderr)
         for line in _tail_file(log_file, 40):
             sys.stderr.write(line if line.endswith("\n") else line + "\n")
         print(
-            "Hint: 若提示端口被占用可换 --port 0 或 --name <其他名字>；若 import 报错检查安装环境",
+            "Hint: 若提示端口被占用可换 --port 0 或 --name <其他名字>；日志在项目目录 .blender_cli/ 下",
             file=sys.stderr,
         )
         return 8
@@ -469,29 +615,43 @@ def _down_unlocked(name: str) -> None:
 
     state = _read_json_file(_state_path(name))
     initial_pid = state.get("pid") if state else None
-    shutdown_sent = False
-    if state and isinstance(state.get("url"), str) and isinstance(state.get("token"), str):
-        url = state["url"].rstrip("/")
+    url = state["url"].rstrip("/") if state and isinstance(state.get("url"), str) else None
+    token = state["token"] if state and isinstance(state.get("token"), str) else None
+
+    if url and token:
         try:
-            with _new_client(httpx.Timeout(3.0, connect=1.0)) as client:
+            with _new_client(httpx.Timeout(2.0, connect=0.8)) as client:
                 client.post(
                     f"{url}/v1/shutdown",
                     json={},
-                    headers={"Authorization": f"Bearer {state['token']}"},
+                    headers={"Authorization": f"Bearer {token}"},
                 )
-            shutdown_sent = True
-        except (httpx.HTTPError, OSError):
+        except Exception:
             pass
 
+    # Bounded poll: server removes its own state file on clean exit.
+    for _ in range(60):
+        current = _read_json_file(_state_path(name))
+        if current is None:
+            break
+        pid_now = current.get("pid")
+        alive = diagnostics.is_pid_alive(pid_now) if isinstance(pid_now, int) else False
+        if not alive:
+            break
+        time.sleep(0.05)
+
+    current = _read_json_file(_state_path(name))
+    pid_for_signal = current.get("pid") if current else None
+    if diagnostics.is_bridge_server_pid(pid_for_signal):
+        with contextlib.suppress(OSError):
+            os.kill(pid_for_signal, signal.SIGTERM)
+        for _ in range(30):
+            if not diagnostics.is_pid_alive(pid_for_signal):
+                break
+            time.sleep(0.05)
+
     if tmux_bin:
-        session_check = _tmux_run(tmux_bin, ["has-session", "-t", tmux_name])
-        if session_check.returncode == 0:
-            deadline = time.monotonic() + (3.0 if shutdown_sent else 0.0)
-            while time.monotonic() < deadline:
-                time.sleep(0.1)
-                session_check = _tmux_run(tmux_bin, ["has-session", "-t", tmux_name])
-                if session_check.returncode != 0:
-                    break
+        with contextlib.suppress(Exception):
             session_check = _tmux_run(tmux_bin, ["has-session", "-t", tmux_name])
             if session_check.returncode == 0:
                 _tmux_run(tmux_bin, ["kill-session", "-t", tmux_name])
@@ -507,10 +667,181 @@ def _cmd_down(args: argparse.Namespace) -> int:
     if not NAME_RE.fullmatch(name):
         print(f"Error: invalid --name {name!r}", file=sys.stderr)
         return 2
-    with _up_lock(name):
+    with _up_lock(name, create_dir=False):
         _down_unlocked(name)
     print("bridge stopped")
     return 0
+
+
+def _save_live_status_cache(diag: dict[str, Any]) -> None:
+    if not diag.get("live_query") or not isinstance(diag.get("matching_status"), dict):
+        return
+    m_status = diag["matching_status"]
+    pid = m_status.get("pid") or m_status.get("blender_pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    directory = runtime_dir(create=False)
+    tmp = directory / f".addon-cache-{pid}.{os.getpid()}.tmp"
+    final = directory / f"addon-{pid}.json"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        snapshot = dict(m_status)
+        snapshot["cached_from_tcp"] = True
+        snapshot["cached_at"] = time.time()
+        tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, final)
+    except OSError:
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    name = _bridge_name(args)
+    if not NAME_RE.fullmatch(name):
+        payload = {"ok": False, "error": {"code": "BAD_REQUEST", "message": f"invalid --name {name!r}"}}
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Error [BAD_REQUEST]: invalid --name {name!r}", file=sys.stderr)
+        return 2
+
+    state_dir = runtime_dir(create=False)
+    state_path = state_dir / f"{name}.json"
+    state = _read_json_file(state_path)
+    t_host = (
+        getattr(args, "blender_host", None)
+        or (state.get("blender_host") if state else None)
+        or "127.0.0.1"
+    )
+    t_port = int(
+        getattr(args, "blender_port", None)
+        or (state.get("blender_port") if state else None)
+        or 19876
+    )
+
+    url_arg = getattr(args, "url", None)
+    url = (url_arg.rstrip("/") if url_arg else None) or (state.get("url") if state else None)
+    token = (
+        getattr(args, "token", None)
+        or os.environ.get("BLENDER_BRIDGE_TOKEN")
+        or (state.get("token") if state else None)
+        or ""
+    )
+
+    bridge_running = False
+    bridge_info: dict[str, Any] = {}
+    bridge_error = None
+    upstreams: list[dict[str, Any]] = []
+    if isinstance(url, str) and url:
+        base_url = url.rstrip("/")
+        bridge_running = _probe_healthz(base_url)
+        bridge_info = {"url": base_url, "healthz": bridge_running}
+        if bridge_running and token:
+            try:
+                with _new_client(httpx.Timeout(5.0, connect=1.5)) as client:
+                    resp = client.get(
+                        f"{base_url}/v1/status?probe=1",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                body = resp.json() if resp.status_code == 200 else None
+                if isinstance(body, dict) and body.get("ok") is True:
+                    bridge_info["status_ok"] = True
+                    bridge_info["pid"] = (body.get("bridge") or {}).get("pid")
+                    if isinstance(body.get("upstreams"), list):
+                        upstreams = body["upstreams"]
+                else:
+                    bridge_info["status_ok"] = False
+                    bridge_error = f"HTTP {resp.status_code} from /v1/status (token mismatch or bad response)"
+            except (httpx.HTTPError, ValueError) as exc:
+                bridge_info["status_ok"] = False
+                bridge_error = str(exc)
+        elif bridge_running and not token:
+            bridge_info["status_ok"] = False
+            bridge_error = "bridge is running but no token found in project state file"
+    else:
+        bridge_info = {"url": None, "healthz": False}
+
+    diag = diagnostics.summarize_target(
+        str(t_host), t_port, state_dir=state_dir, probe_tcp=True
+    )
+    _save_live_status_cache(diag)
+    addon_ok = diag["code"] in ("ADDON_HEALTHY", "ADDON_OLD_VERSION_NO_SERVER_STATUS")
+    bridge_target_ready = False
+    if bridge_running:
+        matched_ups = [u for u in upstreams if u.get("port") == t_port]
+        bridge_target_ready = bool(matched_ups) and matched_ups[0].get("state") == "ready"
+
+    healthy = bool(bridge_running and bridge_target_ready and addon_ok)
+    if healthy:
+        exit_code = 0
+    elif not bridge_running and addon_ok:
+        exit_code = 5
+    else:
+        exit_code = 3
+
+    result = {
+        "ok": healthy,
+        "bridge": bridge_info,
+        "bridge_error": bridge_error,
+        "state_file": str(state_path),
+        "state_dir": str(state_dir),
+        "addon_tcp_ok": addon_ok,
+        "upstreams": upstreams,
+        "diagnosis": diag,
+    }
+
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return exit_code
+
+    url_label = bridge_info.get("url") or "(未找到 bridge 地址/状态文件)"
+    print(
+        f"bridge: {'running' if bridge_running else 'stopped or unreachable'} ({url_label})"
+        + (f" [status: {bridge_error}]" if bridge_error else "")
+    )
+    print(f"state dir: {state_dir}")
+    procs = diag.get("blender_processes") or []
+    if procs:
+        labels = [f"pid={p['pid']}{' (-b background)' if p.get('background') else ''}" for p in procs]
+        print(f"blender process: {', '.join(labels)}")
+    else:
+        print("blender process: not detected in visible process list")
+    addon_files = diag.get("installed_addon_paths") or []
+    print(f"addon file: {addon_files[0] if addon_files else 'not installed'}")
+
+    tcp_probe = diag.get("tcp_probe") or {}
+    tcp_ok = diag["code"] in ("ADDON_HEALTHY", "ADDON_OLD_VERSION_NO_SERVER_STATUS")
+    tcp_detail = (
+        "responding to plugin ping"
+        if tcp_ok
+        else (tcp_probe.get("error") if isinstance(tcp_probe, dict) and tcp_probe.get("error") else "closed")
+    )
+    print(f"addon tcp {t_host}:{t_port}: {'ok' if tcp_ok else 'not ready'} ({tcp_detail})")
+    print(f"diagnosis [{diag['code']}]: {diag['message']}")
+    m_status = diag.get("matching_status") if isinstance(diag.get("matching_status"), dict) else {}
+    if m_status.get("last_error"):
+        print(f"addon last_error: {m_status['last_error']}")
+    for other in diag.get("other_instances") or []:
+        print(
+            f"other addon instance: pid={other.get('pid')} port={other.get('port')} "
+            f"listening={other.get('listening')}"
+        )
+    print(f"hint: {diag['hint']}")
+
+    actions = []
+    if not bridge_running:
+        up_cmd = "blender-cli up" + (f" --name {name}" if name != "default" else "")
+        actions.append(up_cmd)
+    if diag.get("next_command"):
+        actions.append(diag["next_command"])
+    if diag.get("console_code"):
+        actions.append(f"Blender Python Console 执行: {diag['console_code']}")
+    if actions:
+        print("next steps:")
+        for idx, item in enumerate(dict.fromkeys(actions), 1):
+            print(f"  {idx}. {item}")
+    return exit_code
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -577,10 +908,22 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(f"  in_flight: {in_flight_text}")
     elif state == "unreachable":
         print(f"blender: unreachable ({host}:{port})")
-        print(
-            "hint: 确认 Blender GUI 已打开、Blender CLI Bridge 插件已启用且 server 在运行"
-            f"（3D 视口 N → Blender CLI → Start Server，端口 {port}）"
-        )
+        diag = selected.get("diagnostics") if isinstance(selected.get("diagnostics"), dict) else None
+        if diag:
+            print(f"diagnosis [{diag.get('code')}]: {diag.get('message')}")
+            m_status = diag.get("matching_status") if isinstance(diag.get("matching_status"), dict) else {}
+            if m_status.get("last_error"):
+                print(f"addon last_error: {m_status['last_error']}")
+            print(f"hint: {diag.get('hint')}")
+            action = diag.get("next_command") or diag.get("console_code")
+            if action:
+                print(f"Try: {action}")
+            print(f"更多诊断: blender-cli doctor --name {_bridge_name(args)}")
+        else:
+            print(
+                "hint: 确认 Blender GUI 已打开、Blender CLI Bridge 插件已启用且 server 在运行"
+                f"（3D 视口 N → Blender CLI → Start Server，端口 {port}）；可执行 blender-cli doctor 查看诊断"
+            )
     else:
         print(f"blender: {state} ({host}:{port}, connected={'yes' if selected.get('connected') else 'no'})")
         if not args.probe:
@@ -812,6 +1155,14 @@ def _print_manual_install_guide(source_path: Path, reason: str) -> None:
     print('  4. 搜索 “Blender CLI”，勾选启用 “Interface: Blender CLI Bridge”，并点击 Save Preferences。', file=sys.stderr)
 
 
+def _write_addon_state_pointer(addons_dir: Path) -> None:
+    state_dir = str(runtime_dir(create=True))
+    pointer = addons_dir / diagnostics.STATE_POINTER_FILENAME
+    tmp = pointer.with_name(f"{pointer.name}.{os.getpid()}.tmp")
+    tmp.write_text(state_dir + "\n", encoding="utf-8")
+    os.replace(tmp, pointer)
+
+
 def _cmd_install_addon(args: argparse.Namespace) -> int:
     source = resources.files("blender_cli.addon_pkg").joinpath("blender_cli_addon.py")
     source_path = Path(str(source)).resolve()
@@ -837,6 +1188,7 @@ def _cmd_install_addon(args: argparse.Namespace) -> int:
 
     try:
         addons_dir.mkdir(parents=True, exist_ok=True)
+        _write_addon_state_pointer(addons_dir)
         dest = addons_dir / "blender_cli_addon.py"
         if dest.exists() and args.no_overwrite:
             print(f"Skipped (already exists, --no-overwrite): {dest}")
@@ -856,13 +1208,14 @@ def _cmd_install_addon(args: argparse.Namespace) -> int:
         return 2
 
     print(f"Addon installed to: {dest}")
+    print(f"State dir linked for plugin diagnostics: {runtime_dir(create=False)}")
     print(
         "请打开 Blender → Edit → Preferences → Add-ons，搜索 “Blender CLI”，"
         "勾选启用 “Interface: Blender CLI Bridge”，并保存偏好（Save Preferences）使其下次自动启动。"
     )
     print(
-        "若插件之前已启用，可在 3D 视口按 N → Blender CLI 面板点 Stop 再 Start"
-        "（或重启 Blender）以加载新文件。"
+        "若本次是覆盖更新插件文件：请重启 Blender，或在 Add-ons 里取消勾选再重新勾选以加载新代码"
+        "（仅面板 Stop/Start 不会重载 Python 模块；只改端口才用 Stop/Start）。"
     )
     return 0
 
@@ -965,15 +1318,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_skills.add_argument("--no-overwrite", action="store_true")
     p_skills.set_defaults(func=_cmd_install_skills)
 
-    p_up = sub.add_parser("up", parents=[common], help="Start (idempotently) a bridge server in a tmux session.")
+    p_up = sub.add_parser("up", parents=[common], help="Start (idempotently) a detached background bridge server.")
     p_up.add_argument("--port", type=int, default=None)
     p_up.add_argument("--blender-host", default="127.0.0.1")
     p_up.add_argument("--blender-port", type=int, default=None)
     p_up.add_argument("--restart", action="store_true", help="Restart an already-running bridge.")
+    p_up.add_argument("--tmux", action="store_true", help="Run bridge inside a tmux session instead of detached Popen.")
+    p_up.add_argument(
+        "--ensure-addon",
+        action="store_true",
+        help="Also install/update the Blender addon file into Blender's addons directory.",
+    )
     p_up.set_defaults(func=_cmd_up)
 
-    p_down = sub.add_parser("down", parents=[common], help="Stop the bridge server and its tmux session.")
+    p_down = sub.add_parser("down", parents=[common], help="Stop the bridge server cleanly.")
     p_down.set_defaults(func=_cmd_down)
+
+    p_doctor = sub.add_parser("doctor", parents=[common], help="Diagnose bridge and Blender addon connectivity.")
+    p_doctor.add_argument("--json", action="store_true")
+    p_doctor.add_argument("--blender-host", default=None)
+    p_doctor.add_argument("--blender-port", type=int, default=None)
+    p_doctor.set_defaults(func=_cmd_doctor)
 
     p_status = sub.add_parser("status", parents=[common], help="Show bridge and Blender status (non-blocking).")
     p_status.add_argument("--json", action="store_true")
@@ -1032,6 +1397,40 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nInterrupted by user.", file=sys.stderr)
         return 130
+    except OSError as exc:
+        hint = (
+            f"检查当前项目目录和状态目录是否可写（当前状态目录: {runtime_dir(create=False)}；"
+            f"也可用环境变量 {STATE_DIR_ENV} 指定一个可写目录）。"
+        )
+        payload = {
+            "ok": False,
+            "error": {
+                "code": "LOCAL_FS_ERROR",
+                "message": f"{type(exc).__name__}: {exc}",
+                "hint": hint,
+            },
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Error [LOCAL_FS_ERROR]: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"Hint: {hint}", file=sys.stderr)
+        return 5
+    except Exception as exc:
+        payload = {
+            "ok": False,
+            "error": {
+                "code": "CLI_INTERNAL_ERROR",
+                "message": f"{type(exc).__name__}: {exc}",
+                "hint": "可执行 blender-cli doctor 或 blender-cli logs 进一步排查。",
+            },
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"Error [CLI_INTERNAL_ERROR]: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print("Hint: 可执行 blender-cli doctor 或 blender-cli logs 进一步排查。", file=sys.stderr)
+        return 9
 
 
 if __name__ == "__main__":

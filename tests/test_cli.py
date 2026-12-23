@@ -390,6 +390,7 @@ def test_status_ready_busy_unreachable_text_and_json(mock_bridge, capsys):
 
 def test_logs_tail_and_missing(mock_bridge, capsys):
     log_path = cli.runtime_dir() / "default.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text("".join(f"line-{i}\n" for i in range(150)), encoding="utf-8")
     assert cli.main(["logs", "-n", "5"]) == 0
     out = capsys.readouterr().out.splitlines()
@@ -480,7 +481,7 @@ def test_up_tmux_command_escaping_no_token_and_non_default_port_zero(mock_bridge
     fake_tmux.on_new = on_new
     mock_bridge.set_handler(lambda r, b: httpx.Response(200, json={"ok": True, "upstreams": []}))
 
-    rc = cli.main(["up", "--name", "projA", "--blender-port", "19877"])
+    rc = cli.main(["up", "--tmux", "--name", "projA", "--blender-port", "19877"])
     captured = capsys.readouterr()
     assert rc == 0
     assert "bridge started: http://127.0.0.1:23456" in captured.out
@@ -527,11 +528,11 @@ def test_up_tolerates_duplicate_session_and_missing_tmux(mock_bridge, monkeypatc
     mock_bridge.set_handler(
         lambda r, b: httpx.Response(200, json={"ok": True, "name": "default", "upstreams": []})
     )
-    assert cli.main(["up"]) == 0
+    assert cli.main(["up", "--tmux"]) == 0
     assert "bridge started:" in capsys.readouterr().out
 
     monkeypatch.setattr(cli.shutil, "which", lambda name: None)
-    assert cli.main(["up"]) == 8
+    assert cli.main(["up", "--tmux"]) == 8
     assert "tmux" in capsys.readouterr().err
 
 
@@ -547,7 +548,7 @@ def test_up_immediate_session_death_reports_logs(mock_bridge, monkeypatch, capsy
     mock_bridge.set_handler(lambda r, b: httpx.Response(503, json={"ok": False}))
 
     start = time.monotonic()
-    rc = cli.main(["up"])
+    rc = cli.main(["up", "--tmux"])
     elapsed = time.monotonic() - start
     assert rc == 8
     assert elapsed < 2.0
@@ -688,7 +689,7 @@ def test_global_name_before_and_after_subcommand_and_tokenless_state(mock_bridge
         monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/tmux")
         monkeypatch.setattr(cli.subprocess, "run", fake_tmux)
         mock_bridge.set_handler(lambda r, b: httpx.Response(200, json={"ok": True, "upstreams": []}))
-        assert cli.main(["up", "--name", "projA"]) == 0
+        assert cli.main(["up", "--tmux", "--name", "projA"]) == 0
         capsys.readouterr()
         assert any(c[1] == "new-session" for c in fake_tmux.calls)
     finally:
@@ -698,7 +699,9 @@ def test_global_name_before_and_after_subcommand_and_tokenless_state(mock_bridge
 def test_install_skills_default_cwd_project_dir_and_skills_dir(tmp_path, monkeypatch, capsys):
     from importlib import resources
 
-    repo_skill = Path("skills/blender/SKILL.md").read_text(encoding="utf-8")
+    repo_skill = (
+        Path(__file__).resolve().parent.parent / "skills" / "blender" / "SKILL.md"
+    ).read_text(encoding="utf-8")
     packaged = resources.files("blender_cli").joinpath("resources/skills/blender/SKILL.md")
     assert packaged.read_text(encoding="utf-8") == repo_skill, (
         "skills/blender/SKILL.md and packaged resource must stay in sync"
